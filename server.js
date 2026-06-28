@@ -19,9 +19,9 @@ import {
   WORKDAY_TEMPLATE_SIGNATURE,
   PLACEHOLDER_ACCOUNT,
   FILENAME_STRIP_PREFIXES,
-  SSO_TEMPLATE_SIGNATURE,
-  SSO_STAGING_PARA_MAP,
-  SSO_PRODUCTION_PARA_MAP,
+  TEAMS_STAGING_PARA_ID,
+  TEAMS_PRODUCTION_PARA_ID,
+  TEMPLATE_SKILLS,
 } from "./constants.js";
 
 // Polyfill global crypto for Node < 19
@@ -181,167 +181,268 @@ Use ## headings, | tables |, and - bullet lists.`;
   return res.json({ fileName, filePath, markdown });
 });
 
-// ── Integration Endpoints: extract + fill ALL Word docs in resources/ ────────
+// ── Technical Pre-requisite Docs: parallel isolated processing per template ──
 app.post("/extract-docx", async (req, res) => {
-  const { apiKey, page, params = {}, outputDir } = req.body;
+  const { apiKey, page, outputDir } = req.body;
   if (!apiKey || !page?.text) {
     return res.status(400).json({ error: "Missing apiKey or page content." });
   }
 
-  const accountId   = (params.account_id  || "unknown").toLowerCase();
-  const environment = (params.environment || "unknown").toLowerCase();
-  const outDir      = outputDir || DEFAULT_OUTPUT_DIR;
+  const outDir = outputDir || DEFAULT_OUTPUT_DIR;
+  const templateFiles = readdirSync(RESOURCES_DIR).filter(f => f.endsWith(".docx"));
 
-  console.log(`[extract-docx] account=${accountId} env=${environment} url=${page.url} outDir=${outDir}`);
+  // Process each template sequentially so logs are ordered and errors are isolated
+  const generated = [];
+  for (const tmplFile of templateFiles) {
+    try {
+      const result = await processTemplate({ tmplFile, apiKey, page, outDir });
+      generated.push(result);
+    } catch (err) {
+      generated.push({ fileName: tmplFile, error: String(err?.message || err) });
+    }
+  }
 
-  const prompt = `You are extracting integration endpoint URLs from a Workday/HiredScore portal configuration page.
+  return res.json({ generated });
+});
 
-The user is on this page:
-URL: ${page.url}
-Title: ${page.title}
+// ── Per-template processor (runs in isolation) ────────────────────────────────
+async function processTemplate({ tmplFile, apiKey, page, outDir }) {
+  // Each processor independently derives account + env from the page URL
+  const pageUrl     = new URL(page.url);
+  const accountId   = (pageUrl.searchParams.get("account_id")  || "unknown").toLowerCase();
+  const environment = (pageUrl.searchParams.get("environment") || "unknown").toLowerCase();
+  const isProd      = /^prod/i.test(environment);
+
+  const accountDir = join(outDir, accountId);
+  mkdirSync(accountDir, { recursive: true });
+
+  const templatePath = join(RESOURCES_DIR, tmplFile);
+  console.log(`[${tmplFile.slice(0,20)}] account=${accountId} env=${environment}`);
+  const baseName = tmplFile
+    .replace(/\.docx$/i, "")
+    .replace(/\s+/g, "-")
+    .slice(0, 60);
+  const fileName = `${baseName}-${accountId}.docx`;
+  const filePath = join(accountDir, fileName);
+
+  // Detect which template this is — by filename (reliable) rather than paraId
+  // (sequential paraIds like 00000057/00000078 collide across templates)
+  const nameLower = tmplFile.toLowerCase();
+  const isWorkday = nameLower.includes("workday");
+  const isTeams   = nameLower.includes("teams") || nameLower.includes("hm__ta") || nameLower.includes("hm_ta");
+  const isSSO     = nameLower.includes("sso") || nameLower.includes("whitelisting");
+
+  if (!isWorkday && !isSSO && !isTeams) {
+    console.log(`[extract-docx] ${tmplFile}: no recognised template type — skipping`);
+    return { fileName, filePath: null, skipped: true };
+  }
+
+  // Load the skill instructions for this template (matched by filename)
+  const skillEntry = TEMPLATE_SKILLS.find(s => tmplFile === s.template);
+  const skill = skillEntry && existsSync(skillEntry.skill)
+    ? readFileSync(skillEntry.skill, "utf8")
+    : null;
+
+  console.log(`[extract-docx] processing "${skillEntry?.name ?? tmplFile}" (${isProd ? "prod" : "preprod"})`);
+
+  const MAX_ATTEMPTS = 3;
+  let lastValidation = null;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (attempt > 1) {
+      console.log(`[extract-docx] "${skillEntry?.name ?? tmplFile}" retry ${attempt}/${MAX_ATTEMPTS} — ${lastValidation?.reason}`);
+    }
+
+    // Reload XML fresh on every attempt (from existing output for accumulation, else template)
+    const sourceFile = existsSync(filePath) ? filePath : templatePath;
+    const docxBuf    = readFileSync(sourceFile, sourceFile === filePath ? undefined : "binary");
+    const zip        = new PizZip(docxBuf);
+    let   docXml     = zip.files["word/document.xml"].asText();
+
+    // Extract
+    const extracted = await extractForTemplate({ apiKey, page, isProd, isWorkday, isSSO, isTeams, skill });
+
+    // Fill
+    if (isWorkday) docXml = fillWorkday(docXml, extracted, isProd);
+    if (isSSO)     docXml = fillSSO(docXml, extracted, isProd, accountId);
+    if (isTeams)   docXml = fillTeams(docXml, extracted, isProd);
+
+    // Validate
+    lastValidation = validateDocument(docXml, extracted, isProd, accountId, isWorkday, isSSO, isTeams);
+
+    // Save regardless (on success saves clean result; on final attempt saves best effort)
+    if (lastValidation.ok || attempt === MAX_ATTEMPTS) {
+      zip.file("word/document.xml", docXml);
+      const outBuf  = zip.generate({ type: "nodebuffer", compression: "DEFLATE" });
+      const existed = existsSync(filePath);
+      writeFileSync(filePath, outBuf);
+
+      if (lastValidation.ok) {
+        console.log(`[extract-docx] ${existed ? "updated" : "created"} → ${filePath}`);
+        return { fileName, filePath };
+      } else {
+        console.warn(`[extract-docx] saved with validation warning after ${MAX_ATTEMPTS} attempts: ${lastValidation.reason} → ${filePath}`);
+        return { fileName, filePath, validationWarning: lastValidation.reason };
+      }
+    }
+  }
+}
+
+// ── Template-specific AI extraction ──────────────────────────────────────────
+async function extractForTemplate({ apiKey, page, isProd, isWorkday, isSSO, isTeams, skill }) {
+  let fieldsInstructions, jsonShape;
+
+  if (isWorkday) {
+    fieldsInstructions = `Look for the "Generated Endpoints" → "Integration Endpoints" section.
+Extract the first URL listed:
+- ${isProd ? "production_url" : "sandbox_url"}: the first URL in Integration Endpoints`;
+    jsonShape = isProd ? `{"production_url": ""}` : `{"sandbox_url": ""}`;
+  } else if (isSSO) {
+    // Extract actual URLs from portal to verify/override the constructed ones
+    fieldsInstructions = `Look for the "SSO Endpoints" section on the page.
+Extract the ${isProd ? "production" : "staging"} URLs:
+- entity_id_url: the Entity ID URL
+- acs_url: the ACS (Assertion Consumer Service / reply) URL
+- logout_url: the Logout / SLS URL
+If a field is not present on the page, leave it as an empty string.`;
+    jsonShape = `{"entity_id_url": "", "acs_url": "", "logout_url": ""}`;
+  } else if (isTeams) {
+    fieldsInstructions = `Look for the "HM<>TA Endpoints" section. It contains a single line labelled "Hm<>ta:".
+- teams_url: the URL on that line`;
+    jsonShape = `{"teams_url": ""}`;
+  }
+
+  const prompt = `You are extracting endpoint URLs from a HiredScore portal page.
+${skill ? `\nContext (skill instructions for this document):\n${skill.slice(0, 2000)}\n` : ""}
+Page URL: ${page.url}
+Page title: ${page.title}
 
 PAGE CONTENT:
 ${page.text.slice(0, 20_000)}
 
 ---
-Extract all the endpoint URLs listed below. If a value is not found on the page, return an empty string.
+${fieldsInstructions}
 
-1. Workday integration endpoints (look for "Account Endpoint URLs" section):
-   - sandbox_url: the sandbox or implementation endpoint URL
-   - production_url: the production endpoint URL
+Return ONLY a JSON object — no explanation, no markdown:
+${jsonShape}`;
 
-2. SSO endpoints (look for an "SSO Endpoints" section or similar):
-   - entity_id_url: the Entity ID URL
-   - acs_url: the ACS (Assertion Consumer Service) URL
-   - logout_url: the Logout / SLS URL
+  const result = await Agent.prompt(prompt, {
+    apiKey,
+    model: { id: AGENT_MODEL },
+    local: { cwd: process.cwd(), settingSources: [], store: localStore },
+  });
 
-Respond with ONLY a JSON object, nothing else:
-{
-  "sandbox_url": "",
-  "production_url": "",
-  "entity_id_url": "",
-  "acs_url": "",
-  "logout_url": "",
-  "account_name": "<the account or client name shown on the page, or empty string>",
-  "notes": "<any important notes, or empty string>"
-}`;
+  if (result.status === "error") throw new Error(`Agent run failed (id: ${result.id})`);
+  const raw = typeof result.result === "string" ? result.result : JSON.stringify(result.result);
+  const jsonStart = raw.indexOf("{");
+  const jsonEnd   = raw.lastIndexOf("}");
+  if (jsonStart === -1 || jsonEnd === -1) throw new Error("Agent returned no JSON.");
+  return JSON.parse(raw.slice(jsonStart, jsonEnd + 1));
+}
 
-  let extracted;
-  try {
-    const result = await Agent.prompt(prompt, {
-      apiKey,
-      model: { id: AGENT_MODEL },
-      local: { cwd: process.cwd(), settingSources: [], store: localStore },
-    });
-    if (result.status === "error") throw new Error(`Agent run failed (id: ${result.id})`);
-    const raw = typeof result.result === "string" ? result.result : JSON.stringify(result.result);
-    const jsonStart = raw.indexOf("{");
-    const jsonEnd   = raw.lastIndexOf("}");
-    if (jsonStart === -1 || jsonEnd === -1) throw new Error("Agent did not return valid JSON.");
-    extracted = JSON.parse(raw.slice(jsonStart, jsonEnd + 1));
-  } catch (err) {
-    if (err instanceof CursorAgentError) {
-      const msg = `Cursor Agent error: ${err.message}` + (err.isRetryable ? " (retryable)" : " — check your API key.");
-      console.error(msg);
-      return res.status(502).json({ error: msg });
-    }
-    console.error("[extract-docx] error:", err);
-    return res.status(500).json({ error: String(err?.message || err) });
+// ── Document fill functions (one per template type) ───────────────────────────
+function fillWorkday(docXml, extracted, isProd) {
+  if (!isProd && extracted.sandbox_url) {
+    docXml = docXml.replace(
+      new RegExp(`(w14:paraId="${WORKDAY_SANDBOX_PARA_ID}"[^>]*>[\\s\\S]*?<\\/w:pPr>)(<\\/w:p>)`),
+      `$1<w:r><w:rPr><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${xmlEsc(extracted.sandbox_url)}</w:t></w:r>$2`
+    );
+  } else if (isProd && extracted.production_url) {
+    docXml = docXml.replace(
+      new RegExp(`(w14:paraId="${WORKDAY_PRODUCTION_PARA_ID}"[^>]*>[\\s\\S]*?<\\/w:pPr>)(<\\/w:p>)`),
+      `$1<w:r><w:rPr><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${xmlEsc(extracted.production_url)}</w:t></w:r>$2`
+    );
   }
+  return docXml;
+}
 
-  // Process ALL .docx files in resources/
-  mkdirSync(outDir, { recursive: true });
+function fillSSO(docXml, extracted, isProd, accountId) {
+  // Normalize Word's grammar-check run splits for [Client_URL]:
+  //   "[Client_URL" | <proofErr gramStart/> | next run | "]"
+  //   "/["          | <proofErr gramEnd/>   | next run | "Client_URL]"
+  docXml = docXml.replace(
+    /\[Client_URL<\/w:t><\/w:r><w:proofErr w:type="gramStart"\/><w:r[^>]*><w:rPr>[\s\S]*?<\/w:rPr><w:t>\]/g,
+    "[Client_URL]"
+  );
+  docXml = docXml.replace(
+    /\/\[<\/w:t><\/w:r><w:proofErr w:type="gramEnd"\/><w:r[^>]*><w:rPr>[\s\S]*?<\/w:rPr><w:t>Client_URL\]/g,
+    "/[Client_URL]"
+  );
 
-  // Determine which Workday cell to fill based on environment
-  const isProd = /^prod/i.test(environment);
+  // After normalisation, [Client_URL] and .preprod/.app domain are in sibling
+  // <w:r> runs — they're never a single contiguous string. Work at the paragraph
+  // level: each <w:p> contains all runs for that line, so the env marker and the
+  // placeholder are both substrings of the same paragraph XML.
+  const esc = xmlEsc(accountId);
+  const envMarkers = isProd
+    ? [".app.hiredscore.com", "cloud.hiredscore.com"]
+    : [".preprod.hiredscore.com", "cloud-preprod.hiredscore.com"];
 
-  const generated = [];
-
-  for (const tmplFile of readdirSync(RESOURCES_DIR).filter(f => f.endsWith(".docx"))) {
-    const templatePath = join(RESOURCES_DIR, tmplFile);
-    try {
-      const baseName = tmplFile
-        .replace(FILENAME_STRIP_PREFIXES, "")
-        .replace(/\.docx$/i, "")
-        .replace(/\s+/g, "-")
-        .slice(0, 60);
-      const fileName = `${baseName}-${accountId}.docx`;
-      const filePath = join(outDir, fileName);
-
-      // Use existing output file if present (so preprod + prod runs accumulate in one file)
-      const sourceFile = existsSync(filePath) ? filePath : templatePath;
-      const docxBuf    = readFileSync(sourceFile, sourceFile === filePath ? undefined : "binary");
-      const zip        = new PizZip(docxBuf);
-      let   docXml     = zip.files["word/document.xml"].asText();
-
-      // ── Universal: replace all [ACCOUNT] placeholders with account_id ──────
-      docXml = docXml.replaceAll(PLACEHOLDER_ACCOUNT, xmlEsc(accountId));
-
-      // ── Workday Integration doc: fill the cell for the current environment ─
-      const isWorkday = docXml.includes(`w14:paraId="${WORKDAY_SANDBOX_PARA_ID}"`)
-                     || docXml.includes(`w14:paraId="${WORKDAY_PRODUCTION_PARA_ID}"`);
-      if (isWorkday) {
-        if (!isProd) {
-          docXml = docXml.replace(
-            new RegExp(`(w14:paraId="${WORKDAY_SANDBOX_PARA_ID}"[^>]*>[\\s\\S]*?<\\/w:pPr>)(<\\/w:p>)`),
-            `$1<w:r><w:rPr><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${xmlEsc(extracted.sandbox_url || "(not provided)")}</w:t></w:r>$2`
-          );
-        } else {
-          docXml = docXml.replace(
-            new RegExp(`(w14:paraId="${WORKDAY_PRODUCTION_PARA_ID}"[^>]*>[\\s\\S]*?<\\/w:pPr>)(<\\/w:p>)`),
-            `$1<w:r><w:rPr><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${xmlEsc(extracted.production_url || "(not provided)")}</w:t></w:r>$2`
-          );
-        }
-        // Update document title (idempotent — only changes if not already set)
-        docXml = docXml.replace(
-          '<w:t xml:space="preserve"> Studio Integration Configuration Guide</w:t>',
-          `<w:t xml:space="preserve"> Studio Integration Configuration Guide — ${xmlEsc(accountId)}</w:t>`
-        );
+  docXml = docXml.replace(
+    /(<w:p\b[^>]*>[\s\S]*?<\/w:p>)/g,
+    (para) => {
+      if (!para.includes("[Client_URL]")) return para;
+      if (envMarkers.some(m => para.includes(m))) {
+        return para.replaceAll("[Client_URL]", esc);
       }
+      return para;
+    }
+  );
 
-      // ── SSO & Whitelisting Questionnaire: per-field injection ────────────────
-      const isSSO = docXml.includes(SSO_TEMPLATE_SIGNATURE);
-      if (isSSO) {
-        const paraMap = isProd ? SSO_PRODUCTION_PARA_MAP : SSO_STAGING_PARA_MAP;
-        const prefix  = isProd ? "Production: " : "Staging: ";
-
-        // entity_id and sign_on both use the same extracted entity_id_url
-        const urlForField = {
-          entity_id: extracted.entity_id_url || "",
-          sign_on:   extracted.entity_id_url || "",
-          acs:       extracted.acs_url       || "",
-          logout:    extracted.logout_url    || "",
-          sp_link:   null, // constructed from account_id below
-        };
-
-        for (const [field, { paraId, fill }] of Object.entries(paraMap)) {
-          if (fill === "account_id") {
-            // End-user SP link: replace [Client_URL] placeholder
-            docXml = replaceInParagraph(docXml, paraId, "[Client_URL]", xmlEsc(accountId));
-          } else {
-            const url = urlForField[field];
-            if (url) {
-              docXml = injectUrlInParagraph(docXml, paraId, prefix, url);
-            }
-          }
-        }
-      }
-
-      zip.file("word/document.xml", docXml);
-      const outBuf = zip.generate({ type: "nodebuffer", compression: "DEFLATE" });
-      const existed = existsSync(filePath);
-      writeFileSync(filePath, outBuf);
-
-      console.log(`[extract-docx] ${existed ? "updated" : "created"} → ${filePath}`);
-      generated.push({ fileName, filePath });
-    } catch (fileErr) {
-      console.error(`[extract-docx] failed for ${tmplFile}:`, fileErr);
-      generated.push({ fileName: tmplFile, error: String(fileErr?.message || fileErr) });
+  // Verify constructed URLs against what the portal shows; override if different.
+  const envDomain = isProd
+    ? `${accountId}.app.hiredscore.com`
+    : `${accountId}.preprod.hiredscore.com`;
+  const constructed = {
+    entity_id: `https://${envDomain}/${accountId}/saml_sp/metadata`,
+    acs:       `https://${envDomain}/${accountId}/saml_sp/acs`,
+    logout:    `https://${envDomain}/${accountId}/saml_sp/sls`,
+  };
+  const fromPortal = {
+    entity_id: extracted.entity_id_url || "",
+    acs:       extracted.acs_url       || "",
+    logout:    extracted.logout_url    || "",
+  };
+  for (const [key, portalUrl] of Object.entries(fromPortal)) {
+    const builtUrl = constructed[key];
+    if (portalUrl && portalUrl !== builtUrl) {
+      console.log(`[fillSSO] ${key}: portal URL differs — overriding constructed value`);
+      docXml = docXml.replaceAll(xmlEsc(builtUrl), xmlEsc(portalUrl));
     }
   }
+  return docXml;
+}
 
-  return res.json({ generated, extracted });
-});
+function fillTeams(docXml, extracted, isProd) {
+  const paraId = isProd ? TEAMS_PRODUCTION_PARA_ID : TEAMS_STAGING_PARA_ID;
+  const prefix = isProd ? "Production: " : "Staging: ";
+  const url    = extracted.teams_url || "";
+  if (url) docXml = injectUrlInParagraph(docXml, paraId, prefix, url);
+  return docXml;
+}
+
+// ── Validation (per template type) ────────────────────────────────────────────
+function validateDocument(docXml, extracted, isProd, accountId, isWorkday, isSSO, isTeams) {
+  if (isWorkday) {
+    const url = isProd ? extracted.production_url : extracted.sandbox_url;
+    if (!url) return { ok: false, reason: "No URL was extracted from the portal" };
+    if (!docXml.includes(xmlEsc(url))) return { ok: false, reason: `Extracted URL not found in output XML: ${url}` };
+  }
+  if (isSSO) {
+    const domain = isProd
+      ? `${accountId}.app.hiredscore.com`
+      : `${accountId}.preprod.hiredscore.com`;
+    if (!docXml.includes(xmlEsc(domain))) {
+      return { ok: false, reason: `Expected domain "${domain}" not found in output — [Client_URL] replacement may have failed` };
+    }
+  }
+  if (isTeams) {
+    const url = extracted.teams_url;
+    if (!url) return { ok: false, reason: "No teams_url was extracted from the portal" };
+    if (!docXml.includes(xmlEsc(url))) return { ok: false, reason: `Teams URL not found in output XML: ${url}` };
+  }
+  return { ok: true };
+}
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 function saveMarkdown(markdown, label, sourceUrl, outputDir = DEFAULT_OUTPUT_DIR) {

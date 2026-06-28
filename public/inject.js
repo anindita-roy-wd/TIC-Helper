@@ -118,9 +118,9 @@
       <div class="t-lbl">Built-in</div>
 
       <div class="t-builtin">
-        <div class="t-builtin-name">Generate Endpoint Doc<span class="t-badge">Word</span></div>
-        <div class="t-builtin-desc">Extracts Account Endpoint URLs from this page and fills the Integration Configuration Guide template.</div>
-        <button class="t-builtin-run" id="tic-endpoints-btn">▶ Generate Endpoint Doc</button>
+        <div class="t-builtin-name">Generate Technical Pre-requisite Docs<span class="t-badge">Word</span></div>
+        <div class="t-builtin-desc">Extracts endpoint URLs from this page and fills all integration pre-requisite document templates.</div>
+        <button class="t-builtin-run" id="tic-endpoints-btn">▶ Generate Technical Pre-requisite Docs</button>
       </div>
 
       <div class="t-builtin">
@@ -266,8 +266,7 @@
   // ── Built-in: Integration Endpoints doc ───────────────────────────────────
   document.getElementById("tic-endpoints-btn").addEventListener("click", async () => {
     if (!checkKey()) return;
-    const page   = extractPage();
-    const params = extractUrlParams();
+    const page = extractPage();
     setStatus("Extracting endpoint URLs…");
     clearResult();
     setBusy(true);
@@ -277,7 +276,7 @@
       const res = await fetch(`http://localhost:${port}/extract-docx`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ apiKey: settings.apiKey, page, params, outputDir: settings.outputDir || null }),
+        body: JSON.stringify({ apiKey: settings.apiKey, page, outputDir: settings.outputDir || null }),
       });
       if (!res.ok) { const b = await res.text(); throw new Error(b || `Server error ${res.status}`); }
       const data = await res.json();

@@ -26,6 +26,10 @@ tic-helper/
 ├── package.json
 ├── public/
 │   └── inject.js      # Bookmarklet UI script (served by the server)
+├── skills/            # Per-template extraction instructions
+│   ├── workday-integration.md
+│   ├── sso-questionnaire.md
+│   └── ms-teams-guide.md
 └── resources/         # Word template files (not committed — add your own)
     ├── Client__HiredScore Workday Integration - Configuration Guide.docx
     ├── Client HiredScore SSO & Whitelisting Technical Questionnaire - ....docx
@@ -78,7 +82,7 @@ That's it — you only need to do this once.
    - Click **Save settings**
 5. Use the built-in commands:
 
-### Generate Endpoint Doc
+### Generate Technical Pre-requisite Docs
 Extracts endpoint URLs from the current portal page and populates all Word templates in `resources/`. One click, no config needed.
 
 - The **account ID** and **environment** are read automatically from the URL (`?account_id=...&environment=...`).
@@ -125,7 +129,10 @@ Files are written to `~/Desktop/TICDocs/` by default. You can change this in ⚙
 Run **preprod** page first → staging rows filled. Run **prod** page next → production rows filled in the same file.
 
 ### MS Teams Configuration Guide
-All `[ACCOUNT]` placeholders replaced with `account_id`.
+| Environment | What gets filled |
+|---|---|
+| preprod | Staging ms-auth URL (extracted from "HM<>TA Endpoints" section) |
+| production | Production ms-auth URL (extracted from "HM<>TA Endpoints" section) |
 
 ---
 
@@ -142,8 +149,102 @@ All hardcoded values live in `constants.js`. Key settings:
 | `WORKDAY_PRODUCTION_PARA_ID` | `625B4417` | paraId of production cell in Workday doc |
 | `SSO_STAGING_PARA_MAP` | — | paraId → field mapping for SSO staging rows |
 | `SSO_PRODUCTION_PARA_MAP` | — | paraId → field mapping for SSO production rows |
+| `TEAMS_STAGING_PARA_ID` | `00000078` | paraId of staging ms-auth cell in Teams doc |
+| `TEAMS_PRODUCTION_PARA_ID` | `00000079` | paraId of production ms-auth cell in Teams doc |
+| `TEMPLATE_SKILLS` | — | Maps each template's detection signature to its skill file |
 
 > **If you regenerate a template** from scratch, the `paraId` values will change. Re-inspect the XML and update the relevant constants.
+
+---
+
+## Adding a new document template
+
+Follow these steps every time you want TIC Helper to populate a new `.docx` file.
+
+### Step 1 — Add the template file
+
+Drop the `.docx` into `resources/`. The server picks up all `.docx` files in that folder automatically on the next run — no code change needed for discovery.
+
+### Step 2 — Inspect the Word XML to find target paraIds
+
+Run this in the project root to extract the XML and find the paragraphs you want to fill:
+
+```bash
+node --input-type=module <<'EOF'
+import PizZip from "pizzip";
+import { readFileSync, writeFileSync } from "fs";
+const buf = readFileSync("resources/YOUR_TEMPLATE.docx");
+const zip = new PizZip(buf);
+writeFileSync("/tmp/doc.xml", zip.files["word/document.xml"].asText());
+console.log("Written to /tmp/doc.xml");
+EOF
+```
+
+Open `/tmp/doc.xml` and search for the placeholder text (e.g. `[ACCOUNT]`, `[Client_URL]`, or an empty cell near a known label). Note the `w14:paraId` attribute on the enclosing `<w:p>` element — that's your target ID.
+
+### Step 3 — Add constants
+
+Open `constants.js` and add a block for the new template:
+
+```js
+// ── Your New Template ─────────────────────────────────────────────────────
+export const NEW_TEMPLATE_SIGNATURE    = 'w14:paraId="XXXXXXXX"'; // any unique paraId from this doc
+export const NEW_TEMPLATE_STAGING_ID   = "XXXXXXXX";              // paraId to fill on preprod
+export const NEW_TEMPLATE_PRODUCTION_ID = "YYYYYYYY";             // paraId to fill on prod
+```
+
+Then add an entry to the `TEMPLATE_SKILLS` array at the bottom of `constants.js`:
+
+```js
+{
+  name:      "Your New Template Name",
+  signature: NEW_TEMPLATE_SIGNATURE,
+  skill:     join(SKILLS_DIR, "your-new-template.md"),
+  template:  "YOUR_TEMPLATE.docx",
+},
+```
+
+### Step 4 — Add filling logic to `server.js`
+
+Inside the per-template `for` loop in the `/extract-docx` endpoint, add a detection block after the existing ones:
+
+```js
+// ── Your New Template ─────────────────────────────────────────────────────
+const isNewTemplate = docXml.includes(NEW_TEMPLATE_SIGNATURE);
+if (isNewTemplate) {
+  const paraId = isProd ? NEW_TEMPLATE_PRODUCTION_ID : NEW_TEMPLATE_STAGING_ID;
+  const prefix = isProd ? "Production: " : "Staging: ";
+  const url    = extracted.your_field || "";           // from AI extraction below
+  if (url) docXml = injectUrlInParagraph(docXml, paraId, prefix, url);
+}
+```
+
+If the new template needs data extracted by AI, also add a line to the extraction prompt in the same file:
+
+```
+4. Your new section (look for "Section Name" on the page):
+   - your_field: description of what to extract
+```
+
+And add `"your_field": ""` to the JSON response template in the prompt.
+
+### Step 5 — Write the skill file
+
+Create `skills/your-new-template.md` using the same structure as the existing skills:
+
+```
+# Skill: Your New Template Name
+## Template file
+## Purpose
+## Trigger
+## What to extract
+## What gets filled in the document  ← include location, paraIds, env rule
+## Strict scope — what is NOT changed
+## Output file
+## Refinement notes
+```
+
+Use one of the existing skill files in `skills/` as a reference.
 
 ---
 
